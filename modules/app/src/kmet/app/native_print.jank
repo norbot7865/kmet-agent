@@ -1,0 +1,166 @@
+(ns kmet.app.native-print
+  "The native --print agent loop: one headless round trip with no interactive
+   backend. Composes the ported pieces — the srce kernel, the native tool
+   service with its permission gate, the curl HTTP transport and the native
+   OpenAI SSE decoding — against a local fixture provider:
+
+     prompt → model → tool call → native tool execution → tool result →
+     model → final answer printed
+
+   Exits 0 when the answer names the tool's output, nonzero on any failure,
+   so a fresh process is the whole contract (pi's print mode, the native
+   host's slice of it).
+
+   Run from kmet-agent with the sibling checkouts on the module path:
+
+     jank --module-path modules/app/src:../srce/src:../host/src:../net/src:../ai/src \\
+          run modules/app/src/kmet/app/native_print.jank"
+  (:require [clojure.string :as str]
+            [kmet.ai.native-sse :as sse]
+            [kmet.app.native-tools.core :as tools]
+            [kmet.host.concurrent :as concurrent]
+            [kmet.host.process :as process]
+            [kmet.net.http :as http]
+            [kmet.net.json :as json]
+            [kmet.srce.core :as srce]))
+
+(def api-key "test_secret_key")
+(def model "test-model-x")
+
+(defn- wait-for-port
+  "The fixture's stdout port line."
+  [p]
+  (let [deadline (+ (concurrent/monotonic-ms) 15000)
+        line (atom nil)]
+    (while (and (nil? @line) (< (concurrent/monotonic-ms) deadline))
+      (when-let [chunk (process/read-chunk! p :out)]
+        (swap! line str chunk)
+        (when (str/includes? @line "\n")
+          (reset! line (first (str/split-lines @line))))))
+    (when (nil? @line)
+      (throw (ex-info "provider fixture did not report a port" {})))
+    (str/trim @line)))
+
+(defn- boot!
+  "The headless composition: tool registry, permission gate and the runner
+   tools, as srce mounts."
+  [root]
+  (srce/plugin! root tools/tools-service)
+  (srce/plugin! root tools/permissions-service {:policy tools/allow-all})
+  (doseq [tool [(tools/make-echo-tool "echo") (tools/make-bash-tool "bash")]]
+    (srce/plugin! root {:name (keyword "mount" (:name tool))
+                         :inject {:tools nil}
+                         :apply (fn [ctx _] (tools/mount-tool! ctx tool))})))
+
+(defn- declared-tools
+  "The mounted tools as the wire's tool declarations, in registry order."
+  [root]
+  (let [reg (srce/get root :tools)]
+    (mapv (fn [[name tool]]
+            {:type "function"
+             :function {:name name
+                        :description (:description tool)
+                        :parameters {:type "object" :properties {} :required []}}})
+          ((:entries reg) :kmet/tool))))
+
+(defn- send!
+  "One model turn over the OpenAI chat-completions wire. Returns the parsed
+   turn: {:text … :tool-calls […] :stop-reason … :error …}."
+  [base-url messages tools]
+  (let [turn (atom {:text "" :tool-calls [] :stop-reason nil :error nil})
+        response (http/post (str base-url "/v1/chat/completions")
+                           {:headers {"Authorization" (str "Bearer " api-key)
+                                      "Content-Type" "application/json"}
+                            :body (json/generate-string (cond-> {:model model :stream true
+                                                                 :messages messages}
+                                                        (seq tools) (assoc :tools tools)))
+                            :as :stream :timeout 20000 :proxy :none})]
+    (try
+      (sse/process-openai-stream
+       response
+       (fn [{:keys [type content arguments name id stop-reason message index] :as event}]
+         (case type
+           :text (swap! turn update :text str content)
+           :tool-call (swap! turn update :tool-calls conj {:id id :name name
+                                                            :arguments arguments :index (:index event)})
+           ;; argument deltas continue the open call at their index
+           :tool-call-args (swap! turn update :tool-calls
+                                  (fn [calls]
+                                    (mapv #(if (= (:index %) index)
+                                             (update % :arguments str arguments)
+                                             %)
+                                          calls)))
+           :done (swap! turn (fn [t] (if (:stop-reason t) t (assoc t :stop-reason stop-reason))))
+           :error (swap! turn assoc :error message)
+           nil))
+       nil)
+      (finally (http/close! response)))
+    @turn))
+
+(defn- exec-tool-call!
+  "One tool call through the gated tool service; JSON arguments, the wire's
+   own shape."
+  [root {:keys [name arguments]}]
+  (let [args (try (json/parse-string arguments true)
+                  (catch cpp/jank.runtime.object_ref _ {}))
+        result (tools/invoke-tool root name args)]
+    {:name name :arguments args :result result}))
+
+(defn -main
+  []
+  (let [root (srce/root)
+        fixture (process/start ["python3" "../ai/test/fixtures/native_provider.py"]
+                                {:in :pipe :out :pipe :err :inherit})]
+    (try
+      (boot! root)
+      (let [base-url (str "http://127.0.0.1:" (wait-for-port fixture))
+            ;; the prompt: a run whose answer needs one tool call
+            messages [{:role "user" :content "run it"}]
+            first-turn (send! base-url messages (declared-tools root))]
+        (cond
+          (:error first-turn)
+          (do (println "agent loop failed:" (:error first-turn))
+              (concurrent/exit! 1))
+
+          (not= :tool-use (:stop-reason first-turn))
+          (do (println "agent loop failed: expected a tool call, got stop-reason"
+                       (:stop-reason first-turn))
+              (concurrent/exit! 1))
+
+          :else
+          (let [call (first (:tool-calls first-turn))
+                executed (exec-tool-call! root call)
+                tool-output (str/trim (:content (:result executed)))
+                _ (when (:is-error (:result executed))
+                    (println "agent loop failed: tool" (:name call) "errored:" tool-output)
+                    (concurrent/exit! 1))
+                ;; the tool result rides back on the wire's own message shape
+                messages (into messages
+                               [{:role "assistant"
+                                 :tool_calls [{:id (:id call)
+                                               :function {:name (:name call)
+                                                          :arguments (:arguments call)}}]}
+                                {:role "tool" :tool_call_id (:id call)
+                                 :content tool-output}])
+                final (send! base-url messages nil)]
+            (cond
+              (:error final)
+              (do (println "agent loop failed:" (:error final))
+                  (concurrent/exit! 1))
+
+              (not (str/includes? (:text final) tool-output))
+              (do (println "agent loop failed: the answer does not name the tool output:"
+                          (pr-str (:text final)))
+                  (concurrent/exit! 1))
+
+              :else
+              (do (println (:text final))
+                  (concurrent/exit! 0))))))
+      (catch cpp/jank.runtime.object_ref e
+        (println "agent loop failed:" (ex-message e))
+        (concurrent/exit! 1))
+      (finally
+        (process/destroy-tree! fixture)
+        (process/close-streams! fixture)))))
+
+(-main)
