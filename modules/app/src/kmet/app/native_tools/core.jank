@@ -1,0 +1,243 @@
+(ns kmet.app.native-tools.core
+  "Portable, minimal tool execution and permission gate for ClojureNative.
+   Reuses the app's service seam:
+     :tools        -> tool registry handle (map/atom based)
+     :permissions  -> synchronous policy seam {:policy (fn [ctx req] ...)}
+     :approvals    -> human/dialog approval seam {:ask! (fn [ctx req] ...)}"
+  (:require [clojure.string :as str]
+            [kmet.host.fs :as fs]
+            [kmet.host.process :as process]
+            [kmet.srce.core :as srce]))
+
+;; ── Registry Handle ────────────────────────────────────────────────────────
+
+(defn make-registry
+  "A map/atom-backed registry handle implementing the basic operations of
+   kmet.app.registry/Registry without requiring defprotocol / reify on native hosts."
+  ([] (make-registry (atom [])))
+  ([state]
+   {:state state
+    :register! (fn [tag tool-name value owner]
+                 (let [entry {:tag tag :name tool-name :value value :owner owner}]
+                   (swap! state
+                          (fn [entries]
+                            (let [idx (first (keep-indexed
+                                              (fn [i e]
+                                                (when (and (= (:tag e) tag)
+                                                           (= (:name e) tool-name)
+                                                           (= (:owner e) owner))
+                                                  i))
+                                              entries))]
+                              (if idx
+                                (assoc entries idx entry)
+                                (conj entries entry)))))
+                   ;; Disposer
+                   (fn []
+                     (let [removed? (atom false)]
+                       (swap! state
+                              (fn [entries]
+                                (let [filtered (vec (remove #(= % entry) entries))]
+                                  (when (< (count filtered) (count entries))
+                                    (reset! removed? true))
+                                  filtered)))
+                       @removed?))))
+    :deregister! (fn [tag tool-name owner]
+                   (swap! state
+                          (fn [entries]
+                            (vec (remove (fn [e]
+                                           (and (= (:tag e) tag)
+                                                (= (:name e) tool-name)
+                                                (or (nil? owner) (= (:owner e) owner))))
+                                         entries))))
+                   nil)
+    :entries (fn [tag]
+               (mapv (fn [entry] [(:name entry) (:value entry)])
+                     (filter (fn [item] (= (:tag item) tag)) @state)))
+    :entry (fn [tag tool-name]
+             (some (fn [e] (when (and (= (:tag e) tag) (= (:name e) tool-name))
+                             (:value e)))
+                   @state))
+    :clear! (fn [tag]
+              (swap! state (fn [entries] (vec (remove (fn [item] (= (:tag item) tag)) entries))))
+              nil)}))
+
+(defn register-tool!
+  [reg tool-def owner]
+  ((:register! reg) :kmet/tool (:name tool-def) tool-def owner))
+
+(defn get-tool
+  [reg tool-name]
+  ((:entry reg) :kmet/tool tool-name))
+
+(defn mount-tool!
+  "Mount a tool definition into ctx's :tools service as an unwinding effect."
+  [ctx tool-def]
+  (let [reg (srce/get ctx :tools)
+        tool-name (:name tool-def)]
+    (when-not reg
+      (throw (ex-info (str "No :tools registry in ctx to mount " tool-name)
+                      {:tool tool-name})))
+    (srce/effect ctx
+                 (fn []
+                   (let [disposer (register-tool! reg tool-def (keyword "tool" tool-name))]
+                     (fn [] (disposer) nil)))
+                 (keyword "tool" tool-name))
+    nil))
+
+;; ── Plugins ────────────────────────────────────────────────────────────────
+
+(srce/defplugin tools-service
+  {:name :tools
+   :provide #{:tools}
+   :apply (fn [ctx _config]
+            (srce/provide! ctx :tools (make-registry) {:in (:parent ctx)}))})
+
+;; ── Permissions & Approvals ────────────────────────────────────────────────
+
+(def verdicts #{:allow :deny :ask})
+
+(defn allow-all [_ctx _req] :allow)
+(defn deny-all [_ctx _req] :deny)
+
+(defn- failure-message
+  [e]
+  (if (= "exception_info" (type e))
+    (str (ex-message e))
+    (str e)))
+
+(defn decide
+  [policy-svc ctx req]
+  (try
+    (let [ans ((:policy policy-svc) ctx req)
+          v (if (map? ans) (:decision ans) ans)
+          r (when (map? ans) (:reason ans))]
+      (if (contains? verdicts v)
+        {:decision v :reason r}
+        {:decision :deny :reason (str "Invalid verdict: " (pr-str ans))}))
+    (catch cpp/jank.runtime.object_ref e
+      {:decision :deny :reason (str "Policy error: " (failure-message e))})
+    (catch cpp/std.exception e
+      {:decision :deny :reason (str "Policy error: " (cpp/.what e))})))
+
+(defn check-permission
+  "Evaluate policy for tool-call req:
+     {:tool-name str :args map :signal sig}
+   Returns nil if allowed, or {:block true :reason str}."
+  [ctx req]
+  (when-let [p-svc (srce/get ctx :permissions)]
+    (let [{:keys [decision reason]} (decide p-svc ctx req)]
+      (case decision
+        :allow nil
+        :deny {:block true :reason (or reason "Denied by permission policy")}
+        :ask (let [app-svc (srce/get ctx :approvals)
+                   ask! (or (:ask! app-svc) (fn [_ _] {:decision :deny :reason "No approval service"}))
+                   ans (try (ask! ctx (cond-> req reason (assoc :reason reason)))
+                            (catch cpp/jank.runtime.object_ref e
+                              {:decision :deny :reason (str "Approval error: " (failure-message e))})
+                            (catch cpp/std.exception e
+                              {:decision :deny :reason (str "Approval error: " (cpp/.what e))}))
+                   v (if (map? ans) (:decision ans) ans)]
+               (if (= :allow v)
+                 nil
+                 {:block true :reason (or (when (map? ans) (:reason ans)) "Approval request denied")}))
+        {:block true :reason (str "Unhandled decision: " decision)}))))
+
+(srce/defplugin permissions-service
+  {:name :permissions
+   :provide #{:permissions}
+   :apply (fn [ctx config]
+            (let [policy-fn (or (:policy config) allow-all)]
+              (srce/provide! ctx :permissions {:policy policy-fn} {:in (:parent ctx)})))})
+
+(srce/defplugin approvals-service
+  {:name :approvals
+   :provide #{:approvals}
+   :apply (fn [ctx config]
+            (let [ask! (or (:ask! config) (fn [_ _] {:decision :deny :reason "No approver"}))]
+              (srce/provide! ctx :approvals {:ask! ask!} {:in (:parent ctx)})))})
+
+;; ── Execution Pipeline ─────────────────────────────────────────────────────
+
+(defn execute-tool
+  "Execute tool through the registry."
+  [reg tool-name args & [opts]]
+  (let [tool (get-tool reg tool-name)]
+    (if-not tool
+      {:content (str "Unknown tool: " tool-name) :is-error true}
+      (try
+        ((:execute tool) args opts)
+        (catch cpp/jank.runtime.object_ref e
+          {:content (str "Error executing " tool-name ": " (failure-message e))
+           :is-error true})
+        (catch cpp/std.exception e
+          {:content (str "Error executing " tool-name ": " (cpp/.what e))
+           :is-error true})))))
+
+(defn tool-point
+  "The shared tool-invocation entrypoint (chain -> check -> execute).
+   req: {:tool-name ... :args ... :signal ...}
+   opts: {:chain (fn [req next] ...)}"
+  [{:keys [chain check execute]} req]
+  (let [body (fn [op]
+               (if-let [blocked (and check (check op))]
+                 {:content (or (:reason blocked) "Tool execution blocked")
+                  :is-error true
+                  :block true}
+                 (execute op)))
+        result (if chain
+                 (chain req body)
+                 (body req))]
+    result))
+
+(defn invoke-tool
+  "High-level tool invocation through ctx."
+  [ctx tool-name args & [opts]]
+  (let [reg (srce/get ctx :tools)
+        req (merge {:tool-name tool-name :args args} opts)]
+    (tool-point
+     {:chain (:chain opts)
+      :check (fn [op] (check-permission ctx op))
+      :execute (fn [op] (execute-tool reg (:tool-name op) (:args op) op))}
+     req)))
+
+;; ── Built-in Native Tools (Echo & Process Exec) ───────────────────────────
+
+(defn make-echo-tool
+  ([] (make-echo-tool "echo"))
+  ([tool-name]
+   {:name tool-name
+    :description "Echo arguments for testing"
+    :execute (fn [args _opts]
+               {:content (or (:message args) "")
+                :is-error false})}))
+
+(defn- timeout-argv
+  [command timeout]
+  (if timeout
+    ["timeout" (str timeout) "/bin/sh" "-c" command]
+    ["/bin/sh" "-c" command]))
+
+(defn make-bash-tool
+  "Minimal native process executor tool for Linux/POSIX. A numeric :timeout
+   seconds is enforced with the timeout(1) utility, which exits 124."
+  ([] (make-bash-tool "bash"))
+  ([tool-name]
+   {:name tool-name
+    :description "Execute a shell command via host.process"
+    :execute (fn [{:keys [command timeout]} _opts]
+               (if (str/blank? command)
+                 {:content "Empty command" :is-error true}
+                 (try
+                   (let [{:keys [exit out err]} (process/sh (timeout-argv command timeout))
+                         timed-out? (= 124 exit)]
+                     {:content (str out
+                                    (when-not (str/blank? err)
+                                      (str "\n[STDERR]\n" err)))
+                      :exit-code exit
+                      :is-error (or timed-out? (not (= 0 exit)))})
+                   (catch cpp/jank.runtime.object_ref e
+                     {:content (str "Failed to spawn process: " (failure-message e))
+                      :is-error true})
+                   (catch cpp/std.exception e
+                     {:content (str "Failed to spawn process: " (cpp/.what e))
+                      :is-error true}))))}))

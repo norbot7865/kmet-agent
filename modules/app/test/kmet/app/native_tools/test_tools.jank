@@ -1,0 +1,93 @@
+(ns kmet.app.native-tools.test-tools
+  (:require [clojure.string :as str]
+            [clojure.test :as test :refer [deftest is]]
+            [kmet.app.native-tools.core :as tools]
+            [kmet.srce.core :as srce]))
+
+(defn- boot-tools []
+  (let [root (srce/root)]
+    (srce/plugin! root tools/tools-service)
+    root))
+
+(defn- mount-echo!
+  [root]
+  (srce/plugin! root
+                {:name :mount/echo
+                 :inject {:tools nil}
+                 :apply (fn [ctx _]
+                          (tools/mount-tool! ctx (tools/make-echo-tool "echo")))}))
+
+(deftest registry-lifecycle-and-unwinding
+  (let [root (boot-tools)
+        reg (srce/get root :tools)]
+    (is (some? reg))
+    (is (nil? (tools/get-tool reg "echo")))
+    (let [mount (mount-echo! root)]
+      (is (some? (tools/get-tool reg "echo")))
+      (is (= {:content "hello native" :is-error false}
+             (tools/execute-tool reg "echo" {:message "hello native"})))
+      (srce/dispose! mount)
+      (is (nil? (tools/get-tool reg "echo"))))))
+
+(deftest permission-policy-gating
+  (let [root (boot-tools)
+        reg (srce/get root :tools)
+        _ (tools/register-tool! reg (tools/make-echo-tool "echo") :manual)
+        policy-state (atom :allow)]
+    (srce/plugin! root tools/permissions-service
+                  {:policy (fn [_ctx req]
+                             (if (= "echo" (:tool-name req))
+                               @policy-state
+                               :deny))})
+    (is (= {:content "ok" :is-error false}
+           (tools/invoke-tool root "echo" {:message "ok"})))
+    (reset! policy-state :deny)
+    (let [res (tools/invoke-tool root "echo" {:message "blocked"})]
+      (is (:is-error res))
+      (is (:block res))
+      (is (str/includes? (:content res) "Denied by permission policy")))
+    (let [res (tools/invoke-tool root "missing" {})]
+      (is (:is-error res))
+      (is (:block res)))))
+
+(deftest approval-channel-interaction
+  (let [root (boot-tools)
+        reg (srce/get root :tools)
+        _ (tools/register-tool! reg (tools/make-echo-tool "echo") :manual)
+        approver-answer (atom :allow)
+        asked-calls (atom [])]
+    (srce/plugin! root tools/permissions-service
+                  {:policy (fn [_ctx _req] :ask)})
+    (srce/plugin! root tools/approvals-service
+                  {:ask! (fn [_ctx req]
+                           (swap! asked-calls conj req)
+                           @approver-answer)})
+    (is (= {:content "approved" :is-error false}
+           (tools/invoke-tool root "echo" {:message "approved"})))
+    (is (= 1 (count @asked-calls)))
+    (is (= "echo" (:tool-name (first @asked-calls))))
+    (reset! approver-answer :deny)
+    (let [res (tools/invoke-tool root "echo" {:message "rejected"})]
+      (is (:is-error res))
+      (is (:block res))
+      (is (str/includes? (:content res) "Approval request denied"))
+      (is (= 2 (count @asked-calls))))))
+
+(deftest native-bash-tool-execution
+  (let [root (boot-tools)
+        reg (srce/get root :tools)
+        _ (tools/register-tool! reg (tools/make-bash-tool "bash") :manual)]
+    (srce/plugin! root tools/permissions-service {:policy tools/allow-all})
+    (let [res (tools/invoke-tool root "bash" {:command "echo 'native tool success'"})]
+      (is (not (:is-error res)))
+      (is (str/includes? (:content res) "native tool success")))
+    (let [res (tools/invoke-tool root "bash" {:command "ls /nonexistent_dir_12345"})]
+      (is (:is-error res))
+      (is (not= 0 (:exit-code res))))
+    (let [res (tools/invoke-tool root "bash" {:command "sleep 2" :timeout 0.2})]
+      (is (:is-error res))
+      (is (= 124 (:exit-code res))))))
+
+(let [res (test/run-tests)]
+  (when-not (and (= 4 (:test res)) (test/successful? res))
+    (throw (ex-info "Native tool execution test failed" res))))
